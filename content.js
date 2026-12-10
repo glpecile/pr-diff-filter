@@ -18,6 +18,8 @@
   let files = new Map();
   let pathById = new Map();
   let hashes = new Map();
+  let misses = new WeakSet();
+  let hiddenHashes = new Set();
 
   const clean = (text) => (text || '').replace(/[‎‏]/g, '').replace(/\s+/g, ' ').trim();
 
@@ -29,12 +31,14 @@
     return hex;
   }
 
-  function insideDiff(node) {
-    for (let n = node.parentElement?.closest('[id^="diff-"]'); n; n = n.parentElement?.closest('[id^="diff-"]')) {
-      if (DIFF_ID.test(n.id)) return true;
+  function diffOf(node) {
+    for (let n = node?.closest?.('[id^="diff-"]'); n; n = n.parentElement?.closest('[id^="diff-"]')) {
+      if (DIFF_ID.test(n.id)) return n;
     }
-    return false;
+    return null;
   }
+
+  const insideDiff = (node) => !!diffOf(node.parentElement);
 
   function candidates(diff) {
     const out = new Set();
@@ -55,7 +59,7 @@
   }
 
   async function resolvePath(diff) {
-    if (pathById.has(diff.id)) return pathById.get(diff.id);
+    misses.add(diff);
     const hash = diff.id.slice('diff-'.length);
     for (const candidate of candidates(diff)) {
       if ((await sha256(candidate)) === hash) {
@@ -95,18 +99,19 @@
   }
 
   async function collect(tree) {
-    for (const diff of document.querySelectorAll('[id^="diff-"]')) {
-      if (!DIFF_ID.test(diff.id)) continue;
-      const path = await resolvePath(diff);
-      if (path) files.set(path, diff.id.slice('diff-'.length));
-    }
-    for (const span of document.querySelectorAll('[data-filterable-item-text]')) {
-      const path = span.textContent.trim();
-      if (path && !files.has(path)) files.set(path, await sha256(path));
-    }
-    for (const { path } of tree.labelled) {
-      if (!files.has(path)) files.set(path, await sha256(path));
-    }
+    const diffs = [...document.querySelectorAll('[id^="diff-"]')].filter(
+      (diff) => DIFF_ID.test(diff.id) && !pathById.has(diff.id) && !misses.has(diff),
+    );
+    await Promise.all(
+      diffs.map(async (diff) => {
+        const path = await resolvePath(diff);
+        if (path) files.set(path, diff.id.slice('diff-'.length));
+      }),
+    );
+    const paths = new Set(tree.labelled.map((leaf) => leaf.path));
+    for (const span of document.querySelectorAll('[data-filterable-item-text]')) paths.add(span.textContent.trim());
+    const fresh = [...paths].filter((path) => path && !files.has(path));
+    await Promise.all(fresh.map(async (path) => files.set(path, await sha256(path))));
   }
 
   function treeItemsByHash() {
@@ -153,6 +158,7 @@
     const counts = new Map(groups.map((g) => [g.id, 0]));
     const hiddenPaths = new Set();
     const targets = new Set();
+    hiddenHashes = new Set();
 
     for (const [path, hash] of files) {
       let hide = false;
@@ -163,6 +169,7 @@
       }
       if (!hide || hash === linked) continue;
       hiddenPaths.add(path);
+      hiddenHashes.add(hash);
       const diff = document.getElementById(`diff-${hash}`);
       if (diff) targets.add(fileContainer(diff));
       for (const item of treeIndex.get(hash) || []) targets.add(item);
@@ -323,6 +330,7 @@
   }
 
   function leavePage() {
+    hiddenHashes = new Set();
     applyHidden(new Set());
     document.getElementById('prdf-counter')?.remove();
     const root = document.getElementById('prdf-root');
@@ -350,6 +358,7 @@
           files = new Map();
           pathById = new Map();
           hashes = new Map();
+          misses = new WeakSet();
         }
         const tree = scanTree();
         await collect(tree);
@@ -373,9 +382,34 @@
     schedule();
   });
 
+  function hideKnownDiffs(node) {
+    if (node.nodeType !== Node.ELEMENT_NODE || !hiddenHashes.size) return;
+    for (const diff of [node, ...node.querySelectorAll('[id^="diff-"]')]) {
+      if (DIFF_ID.test(diff.id) && hiddenHashes.has(diff.id.slice('diff-'.length))) fileContainer(diff).classList.add(HIDDEN);
+    }
+  }
+
+  // Rescans only when a diff, tree item or counter comes or goes, or when a diff without a known path changes.
+  const WATCHED = `[id^="diff-"], ${TREE_ITEM}, [data-filterable-item-text], a[href*="#diff-"], [id^="file-tree-item-diff-"], #files_tab_counter, .Counter, [class*="Counter"]`;
+  const WATCHED_TARGET = `${TREE_ITEM}, #files_tab_counter, .Counter, [class*="Counter"]`;
+  const watched = (node) =>
+    node.nodeType === Node.ELEMENT_NODE && !node.matches(UI_SELECTOR) && (node.matches(WATCHED) || !!node.querySelector(WATCHED));
+
   new MutationObserver((mutations) => {
-    if (mutations.every((m) => m.target.closest?.(UI_SELECTOR))) return;
-    schedule();
+    let changed = false;
+    for (const m of mutations) {
+      if (m.target.closest?.(UI_SELECTOR)) continue;
+      const diff = diffOf(m.target);
+      if (diff) {
+        if (pathById.has(diff.id)) continue;
+        misses.delete(diff);
+        changed = true;
+        continue;
+      }
+      m.addedNodes.forEach(hideKnownDiffs);
+      if (!changed) changed = !!m.target.closest?.(WATCHED_TARGET) || [...m.addedNodes, ...m.removedNodes].some(watched);
+    }
+    if (changed) schedule();
   }).observe(document.documentElement, { childList: true, subtree: true });
 
   for (const evt of ['turbo:load', 'popstate', 'pjax:end', 'hashchange']) window.addEventListener(evt, schedule);
